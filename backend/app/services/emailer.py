@@ -139,6 +139,12 @@ def send_summary_email(
             recipients=[],
             reason="No valid recipient addresses were provided.",
         )
+    if cfg.is_unauthenticated_demo():
+        return EmailDeliveryResult(
+            status="skipped",
+            recipients=recipients,
+            reason="Email delivery is disabled in unauthenticated demo mode.",
+        )
     if not cfg.email_configured():
         return EmailDeliveryResult(
             status="skipped",

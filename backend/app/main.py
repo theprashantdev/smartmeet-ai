@@ -1,20 +1,22 @@
 import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import asdict
+from pathlib import Path
 import re
 from typing import Any, AsyncIterator, Optional
+from urllib.parse import unquote
 
 from sqlalchemy import Engine, desc, func, select
 from sqlalchemy.orm import Session
 from starlette.applications import Starlette
 from starlette.concurrency import run_in_threadpool
-from starlette.datastructures import UploadFile
+from starlette.datastructures import FormData, UploadFile
 from starlette.middleware import Middleware
 from starlette.middleware.cors import CORSMiddleware
-from starlette.requests import Request
+from starlette.requests import ClientDisconnect, Request
 from starlette.responses import FileResponse, JSONResponse, Response
 from starlette.routing import Route
-from starlette.types import ASGIApp, Receive, Scope, Send
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.core.config import Settings, settings as default_settings
 from app.core.errors import (
@@ -51,8 +53,53 @@ from app.services.transcriber import (
 )
 
 SERVICE_VERSION = "2.0.0"
+MULTIPART_OVERHEAD_BYTES = 256 * 1024
 _ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 logger = get_logger("api")
+
+
+def _resolve_static_file(dist_root: Path, raw_path: str) -> Optional[Path]:
+    """Safely resolve a static asset or SPA fallback path strictly within dist_root."""
+    if not dist_root.is_dir():
+        return None
+    try:
+        root_resolved = dist_root.resolve(strict=True)
+    except OSError:
+        return None
+
+    decoded = unquote(raw_path or "")
+    if "\x00" in decoded or "\\" in decoded:
+        return None
+
+    rel = decoded.lstrip("/")
+    if rel.startswith("api/") or rel == "api":
+        return None
+
+    parts = [p for p in rel.split("/") if p]
+    if any(p in {".", ".."} or p.startswith(".") for p in parts):
+        return None
+
+    if rel == "":
+        index_file = (root_resolved / "index.html").resolve(strict=False)
+        if index_file.is_relative_to(root_resolved) and index_file.is_file():
+            return index_file
+        return None
+
+    candidate = (root_resolved / "/".join(parts)).resolve(strict=False)
+    if not candidate.is_relative_to(root_resolved):
+        return None
+
+    if candidate.is_file():
+        return candidate
+
+    # Missing assets or dotted paths must return 404 instead of SPA fallback.
+    if parts[0] == "assets" or "." in parts[-1]:
+        return None
+
+    index_file = (root_resolved / "index.html").resolve(strict=False)
+    if index_file.is_relative_to(root_resolved) and index_file.is_file():
+        return index_file
+    return None
 
 
 class SecurityHeadersMiddleware:
@@ -271,7 +318,7 @@ def create_app(
                 "provider_mode": active_cfg.provider_mode,
                 "demo_mode": active_cfg.demo_mode and active_cfg.provider_mode == "offline_demo",
                 "auth_required": active_cfg.auth_required(),
-                "email_configured": active_cfg.email_configured(),
+                "email_configured": active_cfg.email_delivery_allowed(),
                 "max_upload_bytes": active_cfg.max_upload_bytes,
                 "max_transcript_chars": active_cfg.max_transcript_chars,
                 "supported_formats": sorted(SUPPORTED_FORMATS.keys()),
@@ -316,14 +363,16 @@ def create_app(
         nonlocal active_jobs
         enforce_access(request, active_cfg)
 
-        # Reject obviously oversized multipart bodies early before form parsing.
+        max_request_bytes = active_cfg.max_upload_bytes + MULTIPART_OVERHEAD_BYTES
         content_length = request.headers.get("content-length")
         if content_length is not None:
             try:
                 declared = int(content_length)
             except ValueError as exc:
                 raise BadRequestError("Invalid Content-Length header.") from exc
-            if declared > active_cfg.max_upload_bytes + (256 * 1024):
+            if declared < 0:
+                raise BadRequestError("Invalid Content-Length header.")
+            if declared > max_request_bytes:
                 raise UploadTooLargeError(
                     f"Uploaded request exceeds maximum size of {active_cfg.max_upload_bytes} bytes."
                 )
@@ -334,9 +383,30 @@ def create_app(
         active_jobs += 1
         saved = None
         upload_obj: Optional[UploadFile] = None
+        form: Optional[FormData] = None
+        bytes_seen = 0
+
+        async def bounded_receive() -> Message:
+            nonlocal bytes_seen
+            message = await request.receive()
+            if message.get("type") == "http.request":
+                chunk = message.get("body", b"")
+                bytes_seen += len(chunk)
+                if bytes_seen > max_request_bytes:
+                    raise UploadTooLargeError(
+                        "Uploaded request exceeds maximum size of "
+                        f"{active_cfg.max_upload_bytes} bytes."
+                    )
+            return message
+
+        bounded_request = Request(request.scope, bounded_receive)
         try:
             try:
-                form = await request.form(max_files=1, max_fields=10)
+                form = await bounded_request.form(max_files=1, max_fields=10)
+            except SmartMeetError:
+                raise
+            except ClientDisconnect as exc:
+                raise BadRequestError("Upload was interrupted before completion.") from exc
             except Exception as exc:
                 raise BadRequestError("Request must be valid multipart/form-data.") from exc
 
@@ -412,6 +482,8 @@ def create_app(
         finally:
             if upload_obj is not None:
                 await upload_obj.close()
+            if form is not None:
+                await form.close()
             cleanup_temp_file(saved.temp_path if saved is not None else None)
             active_jobs -= 1
 
@@ -460,6 +532,25 @@ def create_app(
             raise NotFoundError()
         return JSONResponse({"deleted": True, "meeting_id": meeting_id})
 
+    async def api_not_found(_request: Request) -> JSONResponse:
+        return JSONResponse(
+            status_code=404,
+            content={"error": "not_found", "detail": "API endpoint not found."},
+        )
+
+    frontend_dist_path = (
+        Path(active_cfg.frontend_dist_dir) if active_cfg.frontend_dist_dir else None
+    )
+
+    async def serve_frontend(request: Request) -> Response:
+        if frontend_dist_path is None:
+            raise NotFoundError("Frontend assets are not configured.")
+        raw_path = request.path_params.get("full_path", "")
+        target = _resolve_static_file(frontend_dist_path, raw_path)
+        if target is None:
+            raise NotFoundError("Resource not found.")
+        return FileResponse(path=str(target))
+
     routes = [
         Route("/health", health, methods=["GET"]),
         Route("/openapi.json", openapi_json, methods=["GET"]),
@@ -470,6 +561,9 @@ def create_app(
         Route("/api/meetings", list_meetings, methods=["GET"]),
         Route("/api/meetings/{meeting_id}", get_meeting, methods=["GET"]),
         Route("/api/meetings/{meeting_id}", delete_meeting, methods=["DELETE"]),
+        Route("/api/{rest:path}", api_not_found, methods=["GET", "POST", "PUT", "DELETE"]),
+        Route("/", serve_frontend, methods=["GET"]),
+        Route("/{full_path:path}", serve_frontend, methods=["GET"]),
     ]
 
     middleware: list[Middleware] = [Middleware(SecurityHeadersMiddleware)]

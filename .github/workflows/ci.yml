@@ -64,7 +64,7 @@ jobs:
 
       - name: Install frontend dependencies
         working-directory: frontend
-        run: npm install --no-audit --no-fund
+        run: npm ci --no-audit --no-fund
 
       - name: Typecheck frontend
         working-directory: frontend
@@ -103,5 +103,114 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
       - name: Build Docker image
         run: docker build -t smartmeet-ai:ci .
+
+      - name: Install frontend deps and Playwright Chromium for container smoke test
+        working-directory: frontend
+        run: |
+          npm ci --no-audit --no-fund
+          npx playwright install --with-deps chromium
+
+      - name: Start container and run smoke verification
+        env:
+          E2E_BASE_URL: http://127.0.0.1:8000
+        run: |
+          set -euo pipefail
+          docker run -d --name smartmeet-smoke \
+            -p 127.0.0.1:8000:8000 \
+            -e APP_ENV=demo \
+            -e PROVIDER_MODE=offline_demo \
+            -e DEMO_MODE=true \
+            -e DATABASE_URL=sqlite:////tmp/smartmeet_smoke.db \
+            smartmeet-ai:ci
+
+          cleanup() {
+            docker stop smartmeet-smoke >/dev/null 2>&1 || true
+            docker rm smartmeet-smoke >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          echo "Waiting for /health..."
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8000/health > /tmp/health.json; then
+              break
+            fi
+            sleep 1
+          done
+          cat /tmp/health.json
+          python3 -c '
+          import json
+          h = json.load(open("/tmp/health.json"))
+          assert h["status"] == "ok", h
+          assert h["demo_mode"] is True, h
+          assert h["email_configured"] is False, h
+          print("HEALTH CHECK PASSED")
+          '
+
+          echo "Checking / and compiled static assets..."
+          curl -fsS http://127.0.0.1:8000/ > /tmp/index.html
+          grep -q "SmartMeet AI" /tmp/index.html
+          python3 -c '
+          import re, urllib.request
+          html = open("/tmp/index.html").read()
+          assets = re.findall(r"(?:src|href)=\"(/assets/[^\"]+)\"", html)
+          assert assets, "No /assets/* references found in index.html"
+          for asset in assets:
+              with urllib.request.urlopen("http://127.0.0.1:8000" + asset) as r:
+                  assert r.status == 200, (asset, r.status)
+                  data = r.read()
+                  assert len(data) > 0, asset
+                  print(f"ASSET OK: {asset} ({len(data)} bytes)")
+          '
+
+          echo "Checking path traversal rejection..."
+          BAD_CODE=$(curl -s -o /dev/null -w "%{http_code}" --path-as-is "http://127.0.0.1:8000/..%2frequirements.txt")
+          test "$BAD_CODE" -eq 404
+          echo "TRAVERSAL BLOCKED: HTTP $BAD_CODE"
+
+          echo "Checking unknown API route returns JSON 404..."
+          API_404=$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:8000/api/nonexistent")
+          test "$API_404" -eq 404
+          echo "API 404 OK: HTTP $API_404"
+
+          echo "Checking real sample processing and arbitrary audio rejection via API..."
+          curl -fsS http://127.0.0.1:8000/api/samples/q3-beta-planning/audio -o /tmp/sample.wav
+          curl -fsS -X POST http://127.0.0.1:8000/api/meetings/process \
+            -F "audio=@/tmp/sample.wav;type=audio/wav" > /tmp/sample_resp.json
+          python3 -c '
+          import json
+          r = json.load(open("/tmp/sample_resp.json"))
+          assert r["demo_mode"] is True, r
+          assert r["transcription_mode"] == "fixture_matched_sample", r
+          assert any(a["owner"] is None and a["due"] is None for a in r["action_items"]), r
+          print("SAMPLE API PROCESSING PASSED:", r["meeting_id"])
+          '
+
+          python3 -c '
+          import wave
+          with wave.open("/tmp/arbitrary.wav", "wb") as wf:
+              wf.setnchannels(1); wf.setsampwidth(2); wf.setframerate(8000)
+              wf.writeframes(b"\x00\x00" * 800)
+          '
+          ARB_CODE=$(curl -s -o /tmp/arb_resp.json -w "%{http_code}" -X POST http://127.0.0.1:8000/api/meetings/process \
+            -F "audio=@/tmp/arbitrary.wav;type=audio/wav")
+          test "$ARB_CODE" -eq 422
+          cat /tmp/arb_resp.json
+          echo ""
+          echo "ARBITRARY AUDIO REJECTED: HTTP $ARB_CODE"
+
+          echo "Running Playwright E2E smoke test against live Docker container..."
+          (cd frontend && E2E_BASE_URL=http://127.0.0.1:8000 npm run test:e2e)
+
+          echo "Stopping container cleanly..."
+          docker stop smartmeet-smoke
+          EXIT_CODE=$(docker inspect smartmeet-smoke --format='{{.State.ExitCode}}')
+          echo "Container exit code: $EXIT_CODE"
+          docker rm smartmeet-smoke
+          trap - EXIT

@@ -82,6 +82,7 @@ class Settings:
     smtp_timeout_seconds: float = 15.0
     cors_allowed_origins: list[str] = field(default_factory=list)
     store_transcript: bool = True
+    frontend_dist_dir: str = ""
     log_level: str = "INFO"
 
     def email_configured(self) -> bool:
@@ -89,6 +90,16 @@ class Settings:
 
     def auth_required(self) -> bool:
         return bool(self.api_key.strip())
+
+    def is_unauthenticated_demo(self) -> bool:
+        return (
+            (not self.auth_required())
+            and self.demo_mode
+            and self.provider_mode == "offline_demo"
+        )
+
+    def email_delivery_allowed(self) -> bool:
+        return self.email_configured() and not self.is_unauthenticated_demo()
 
     def validate(self) -> None:
         if self.app_env not in VALID_ENVS:
@@ -172,6 +183,7 @@ class Settings:
                 os.getenv("CORS_ALLOWED_ORIGINS"), default_origins
             ),
             store_transcript=_parse_bool(os.getenv("STORE_TRANSCRIPT"), True),
+            frontend_dist_dir=os.getenv("FRONTEND_DIST_DIR", "").strip(),
             log_level=os.getenv("LOG_LEVEL", "INFO").strip().upper(),
         )
         cfg.validate()

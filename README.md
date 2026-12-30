@@ -23,7 +23,8 @@ Full-stack meeting intelligence application with bounded audio validation, tempo
 - **Live OpenRouter and SMTP calls are unverified locally:** Both integrations are tested with strict validation and mock boundaries; no paid API keys or real emails are used in development/CI.
 - **Single-node SQLite baseline:** Processing is bounded in-process (`MAX_CONCURRENT_JOBS`, `PROCESSING_TIMEOUT_SECONDS`); there is no durable distributed background job queue.
 - **No multi-tenant user accounts:** Uses either a single service-level `API_KEY` or explicit synthetic-only `DEMO_MODE=true`.
-- **Docker image serves API only by default:** The multi-stage Dockerfile builds `frontend/dist` and copies it into `/app/frontend_dist`, while `CMD` runs the Uvicorn API server on port `8000`.
+- **Single-container Docker deployment:** The multi-stage Dockerfile builds `frontend/dist` with reproducible `npm ci` and serves both the compiled React frontend and the API on the same origin (`http://localhost:8000`) via `FRONTEND_DIST_DIR=/app/frontend_dist`. Static file serving strictly enforces path containment within `frontend_dist`, blocks dotfiles and symlink escapes, and returns JSON `404` for unknown `/api/*` paths.
+- **Unauthenticated demo email guard:** When running without `API_KEY` in `offline_demo` mode, SMTP delivery is forcibly disabled even if SMTP environment variables are accidentally set.
 - **Local Android Playwright limitation:** Browser E2E tests and screenshots execute on Linux `ubuntu-24.04` in GitHub Actions (Chromium is not available in the Android Termux environment).
 
 ## Quick Start (Offline Demo — No API Keys Required)
@@ -82,9 +83,15 @@ npx playwright install --with-deps chromium
 npm run test:e2e
 ```
 
-Docker:
+Single-container Docker (serves both compiled React frontend and API on `http://localhost:8000`):
 ```bash
 docker build -t smartmeet-ai:ci .
+docker run --rm -p 127.0.0.1:8000:8000 \
+  -e APP_ENV=demo \
+  -e PROVIDER_MODE=offline_demo \
+  -e DEMO_MODE=true \
+  -e DATABASE_URL=sqlite:////tmp/smartmeet.db \
+  smartmeet-ai:ci
 ```
 
 ## Architecture
