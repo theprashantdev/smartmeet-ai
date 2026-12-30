@@ -212,5 +212,6 @@ jobs:
           docker stop smartmeet-smoke
           EXIT_CODE=$(docker inspect smartmeet-smoke --format='{{.State.ExitCode}}')
           echo "Container exit code: $EXIT_CODE"
+          test "$EXIT_CODE" -eq 0
           docker rm smartmeet-smoke
           trap - EXIT
