@@ -1,6 +1,35 @@
 # SmartMeet AI
 
-Full-stack meeting intelligence application with bounded audio validation, temporary-file cleanup, SHA-256-bound offline sample demonstration, strictly validated structured extraction, transcript coverage disclosure, explicit opt-in HTML-escaped email delivery, and downloadable Markdown/JSON summaries.
+**Meeting intelligence workspace with bounded audio uploads, SHA-256-bound offline sample demo, strict structured extraction, transcript coverage disclosure, and single-container serving.**
+
+[Quick Start](#quick-start-offline-demo--no-api-keys-required) · [Screenshots](#real-application-screenshots) · [Architecture](#architecture) · [CI Evidence](#verification-evidence) · [Limitations](#known-limitations)
+
+A full-stack Python (Starlette 1.x + SQLite) and React + TypeScript (Vite) application that turns supported meeting audio into structured summaries, decisions, open questions, and action items — keeping unknown owners and deadlines explicitly marked as *Not stated*.
+
+> **Scope note:** SmartMeet AI does **not** bundle a speech-to-text ML model. In credential-free `offline_demo` mode, only the bundled synthetic WAV fixture (matched by SHA-256) returns a transcript; arbitrary uploaded audio returns `422 transcription_provider_required` instead of fabricating output.
+
+## Problem Solved
+
+Audio-processing demo apps commonly accept unbounded uploads, leak temporary files on failure, invent fake transcripts for arbitrary audio in demo mode, hallucinate missing owners/deadlines, hide transcript truncation, and send unescaped HTML emails without explicit consent.
+
+### What This Repository Implements & Practical Use Case
+
+As a reproducible full-stack meeting-notes prototype served from a single container, SmartMeet AI enforces:
+
+- Streaming upload size caps (`MAX_UPLOAD_BYTES`), format/MIME/magic-byte checks, and `finally` temp-file deletion.
+- Strict schema-validated extraction (`"TBD"`/`"Unknown"` normalized to `null` / *Not stated*) and explicit `transcript_coverage` disclosure when truncated.
+- Opt-in HTML-escaped email delivery (disabled automatically in unauthenticated demo mode) and downloadable Markdown/JSON summaries.
+- Same-origin React + Starlette Docker serving with path-traversal protection and Playwright E2E smoke tests against the live container.
+
+## Real Application Screenshots
+
+Captured automatically by Playwright Chromium in [CI Run #52751368425](https://github.com/theprashantdev/smartmeet-ai/actions/runs/52751368425) against the live offline demo application (commit `1bbf9b7`).
+
+![SmartMeet AI desktop workspace displaying the offline demo notice, bundled synthetic WAV sample runner, summary, decisions, open questions, and action items with Not stated owner and due date](docs/media/desktop-results.png)
+
+<p align="center">
+  <img src="docs/media/mobile-workspace.png" alt="SmartMeet AI mobile layout showing unsupported file rejection banner, transcript coverage 856 of 856 characters analyzed, and timestamped synthetic meeting transcript" width="320" />
+</p>
 
 ## Supported Runtimes
 - **Python:** 3.11+ (verified on Linux Python 3.12 in CI and Python 3.14 locally)
@@ -29,7 +58,21 @@ Full-stack meeting intelligence application with bounded audio validation, tempo
 
 ## Quick Start (Offline Demo — No API Keys Required)
 
-### 1. Start the Backend
+### Option A: Single Container (fastest)
+```bash
+docker build -t smartmeet-ai:ci .
+docker run --rm -p 127.0.0.1:8000:8000 \
+  -e APP_ENV=demo \
+  -e PROVIDER_MODE=offline_demo \
+  -e DEMO_MODE=true \
+  -e DATABASE_URL=sqlite:////tmp/smartmeet.db \
+  smartmeet-ai:ci
+```
+Open **http://127.0.0.1:8000** and click **Run sample meeting**.
+
+### Option B: Local Development Servers
+
+#### 1. Start the Backend
 ```bash
 cd backend
 python3 -m venv .venv
@@ -39,7 +82,7 @@ cp .env.example .env
 uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
-### 2. Start the Frontend
+#### 2. Start the Frontend
 ```bash
 cd frontend
 npm install
@@ -94,21 +137,32 @@ docker run --rm -p 127.0.0.1:8000:8000 \
   smartmeet-ai:ci
 ```
 
+## Verification Evidence
+
+Latest verified `main`-branch GitHub Actions run: [CI Run #52751368425](https://github.com/theprashantdev/smartmeet-ai/actions/runs/52751368425) (commit `1bbf9b7`, December 30, 2026, Python `3.12` + Node `22` on `ubuntu-24.04` — passed):
+
+| Check | Result |
+|---|---|
+| Backend `pip check` / `flake8` / `mypy` | Passed (`19` source files clean) |
+| Backend `pytest --tb=short -v` | **16 passed in 0.30s** |
+| Backend `pip-audit -r requirements.txt` | `No known vulnerabilities found` |
+| Frontend `typecheck` / `npm test` / `build` | **4/4 unit tests passed** |
+| Playwright Chromium E2E | **1 passed** (screenshots uploaded as CI artifact) |
+| Docker smoke test | `/health`, static assets, traversal `404`, API `404`, sample WAV processing, arbitrary WAV `422` rejection, Chromium E2E against container, and clean `SIGTERM` exit code `0` |
+
 ## Architecture
 
-```
-React + TypeScript (Vite)
-  │  POST /api/meetings/process (multipart/form-data)
-  ▼
-Starlette 1.x API
-  ├── Access Control (API_KEY or explicit offline DEMO_MODE)
-  ├── Bounded Streaming Upload + Format & Magic-Byte Validation
-  ├── Temp File Storage (deleted in finally)
-  ├── Concurrency Cap & Processing Timeout
-  ├── Transcription Provider (SHA-256 matched sample fixture in offline mode)
-  ├── Extraction Provider (strict schema + transcript coverage disclosure)
-  ├── SQLite Persistence (Meeting + email outcome)
-  └── Optional Opt-In Emailer (send_email=true, HTML-escaped, mock-tested SMTP)
+```mermaid
+flowchart TD
+    UI["React + TypeScript (Vite)\nSame-origin fetch / AbortController / Export MD & JSON"] --> API["Starlette 1.x API\n(serves API + compiled frontend_dist)"]
+    API --> AUTH["Access Control\n(API_KEY or explicit offline DEMO_MODE)"]
+    AUTH --> UPLOAD["Bounded Streaming Upload\n(format, MIME, magic-byte checks)"]
+    UPLOAD --> TMP["Temp File Storage\n(always deleted in finally)"]
+    TMP --> CONC["Concurrency Cap & Processing Timeout"]
+    CONC --> STT["Transcription Provider\n(SHA-256 matched sample fixture in offline mode;\n422 for arbitrary audio)"]
+    STT --> EXT["Extraction Provider\n(strict Pydantic schema + transcript coverage disclosure)"]
+    EXT --> DB["SQLite Persistence\n(meeting record + email outcome)"]
+    EXT --> EMAIL["Optional Opt-In Emailer\n(send_email=true, HTML-escaped, disabled in unauth demo)"]
 ```
 
 ## External Deployment Note
