@@ -1,171 +1,112 @@
 # SmartMeet AI
 
-Demo currently unavailable.
-Use API docs for evaluation.
+Full-stack meeting intelligence application with bounded audio validation, temporary-file cleanup, SHA-256-bound offline sample demonstration, strictly validated structured extraction, transcript coverage disclosure, explicit opt-in HTML-escaped email delivery, and downloadable Markdown/JSON summaries.
 
-API Base URL:
-https://smartmeet-ai-yxjr.onrender.com
+## Supported Runtimes
+- **Python:** 3.11+ (verified on Linux Python 3.12 in CI and Python 3.14 locally)
+- **Node.js:** 20+ (verified on Node.js 22 in CI and Node.js 24 locally)
+- **Database:** SQLite baseline (verified; PostgreSQL is not included or tested in this baseline)
 
-API Documentation:
-https://smartmeet-ai-yxjr.onrender.com/docs
-> Upload a meeting audio file. Get back a transcript, action items with owners, decisions made, and an optional email summary — in under 60 seconds.
+## Guarantees and Limitations
 
-[![Python](https://img.shields.io/badge/Python-3.11-blue?style=flat-square&logo=python)]()
-[![FastAPI](https://img.shields.io/badge/FastAPI-0.111-green?style=flat-square&logo=fastapi)]()
-[![Whisper](https://img.shields.io/badge/OpenAI-Whisper-orange?style=flat-square)]()
-[![License](https://img.shields.io/badge/License-MIT-yellow?style=flat-square)](LICENSE)
-[![CI](https://github.com/theprashantdev/smartmeet-ai/actions/workflows/ci.yml/badge.svg)](https://github.com/theprashantdev/smartmeet-ai/actions/workflows/ci.yml)
+### Implemented Guarantees
+- **Bounded, validated uploads:** Streaming upload reader enforces `MAX_UPLOAD_BYTES` (default 5 MB), explicit format allowlist (`.wav`, `.mp3`, `.m4a`, `.ogg`), MIME check, and magic-byte verification (`RIFF/WAVE`, `ID3`/MPEG sync, `ftyp`, `OggS`). Temporary files are always deleted in `finally` blocks after both success and failure.
+- **Honest offline demonstration:** `PROVIDER_MODE=offline_demo` ships a real synthetic WAV fixture (`backend/app/static_samples/sample_q3_planning.wav`) bound by SHA-256. Uploading arbitrary audio in offline demo mode returns `422 transcription_provider_required` instead of returning a fictional transcript.
+- **Accurate meeting extraction:** Prompt formatting uses `string.Template` (safe against `{`/`}` inside transcripts), forbids inventing owners or deadlines, and validates all LLM output against a strict Pydantic schema (`extra = "forbid"`). Values like `"TBD"`/`"Unknown"` are normalized to `null` and rendered as *Not stated*.
+- **Transcript coverage disclosure:** If a transcript exceeds `MAX_TRANSCRIPT_CHARS`, the response explicitly sets `transcript_coverage.truncated = true` with analyzed/total character counts and a user-visible warning banner.
+- **Safe email delivery:** Multipart fields `attendee_emails` and `send_email` are parsed explicitly from `multipart/form-data`. Email is **never** sent unless `send_email=true`. All HTML content is escaped with `html.escape(..., quote=True)`, recipients are validated against CR/LF injection, and delivery outcome (`not_requested`, `sent`, `skipped`, `failed`) is persisted in SQLite and returned consistently.
+- **Access control & privacy:** If `API_KEY` is configured, all `/api/*` endpoints require `X-API-Key` or `Authorization: Bearer` (constant-time compare). Without `API_KEY`, access is allowed only when `DEMO_MODE=true` and `PROVIDER_MODE=offline_demo` (forbidden when `APP_ENV=production`). Uploaded audio is never permanently stored. Users can delete saved meeting records via `DELETE /api/meetings/{id}`.
+- **Frontend reliability:** Uses `import.meta.env.VITE_API_BASE_URL` (same-origin relative URLs + Vite dev proxy; no hardcoded `localhost` URL), `AbortController` cancellation, request-ID stale-response protection, accessible keyboard controls (skip link, labeled file picker, `ArrowLeft`/`ArrowRight` tab navigation), retry state, and Markdown/JSON export.
 
-## What It Does
+### Known Limitations
+- **No bundled speech-to-text ML model:** Heavyweight Whisper/`ffmpeg` dependencies are intentionally excluded from the default offline setup. Real transcription of arbitrary recordings requires wiring an external or optional STT provider.
+- **Live OpenRouter and SMTP calls are unverified locally:** Both integrations are tested with strict validation and mock boundaries; no paid API keys or real emails are used in development/CI.
+- **Single-node SQLite baseline:** Processing is bounded in-process (`MAX_CONCURRENT_JOBS`, `PROCESSING_TIMEOUT_SECONDS`); there is no durable distributed background job queue.
+- **No multi-tenant user accounts:** Uses either a single service-level `API_KEY` or explicit synthetic-only `DEMO_MODE=true`.
+- **Docker image serves API only by default:** The multi-stage Dockerfile builds `frontend/dist` and copies it into `/app/frontend_dist`, while `CMD` runs the Uvicorn API server on port `8000`.
+- **Local Android Playwright limitation:** Browser E2E tests and screenshots execute on Linux `ubuntu-24.04` in GitHub Actions (Chromium is not available in the Android Termux environment).
 
-1. You upload an audio file (`.wav`, `.mp3`, `.m4a`, `.ogg`)
-2. Whisper transcribes the audio to text
-3. OpenRouter extracts structured intelligence from the transcript:
-   - Concise meeting summary
-   - Action items with owner names and due dates
-   - Key decisions made
-   - Open questions not resolved
-4. The result is stored in the database and optionally emailed to attendees
+## Quick Start (Offline Demo — No API Keys Required)
 
-## Prerequisites
-
-- Python 3.11+
-- **ffmpeg** installed on the system (required by Whisper)
-  - Ubuntu/Debian: `sudo apt-get install ffmpeg`
-  - macOS: `brew install ffmpeg`
-  - Windows: download from https://ffmpeg.org/download.html
-- PostgreSQL (or SQLite for local dev)
-
-## Quick Start
-
+### 1. Start the Backend
 ```bash
-git clone https://github.com/theprashantdev/smartmeet-ai
-cd smartmeet-ai/backend
-pip install -r requirements.txt
+cd backend
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements-dev.txt
 cp .env.example .env
-# Edit .env — set OPENROUTER_API_KEY and DATABASE_URL
-uvicorn app.main:app --host 0.0.0.0 --port 8000
+uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
-Open **http://localhost:8000/docs** for interactive API docs.
-
-For SQLite (no Postgres needed):
-```env
-DATABASE_URL=sqlite+aiosqlite:///./smartmeet.db
+### 2. Start the Frontend
+```bash
+cd frontend
+npm install
+npm run dev
 ```
 
-## Environment Variables
-
-```env
-OPENROUTER_API_KEY=your_openrouter_api_key_here
-OPENROUTER_MODEL=openai/gpt-4o-mini
-DATABASE_URL=postgresql+asyncpg://user:password@localhost:5432/smartmeet
-SMTP_HOST=smtp.gmail.com
-SMTP_PORT=587
-SMTP_USER=your_email@gmail.com
-SMTP_PASSWORD=your_app_password
-WHISPER_MODEL=base
-```
-
-Email (SMTP) is optional. If `SMTP_USER` is empty, email sending is skipped silently.
+Open **http://localhost:5173** and click **Run sample meeting**.
 
 ## API Endpoints
 
 | Method | Path | Description |
 |--------|------|-------------|
-| `POST` | `/api/meetings/process` | Upload audio, get full meeting intelligence |
-| `GET` | `/api/meetings/` | List all processed meetings |
-| `GET` | `/api/meetings/{id}` | Get a specific meeting record |
-| `GET` | `/health` | Health check |
+| `GET` | `/health` | Service status, mode flags, upload limits, supported formats |
+| `GET` | `/openapi.json` | OpenAPI 3.0.3 schema |
+| `GET` | `/api/samples` | List bundled synthetic sample meetings |
+| `GET` | `/api/samples/{sample_id}/audio` | Download bundled WAV sample audio |
+| `POST` | `/api/meetings/process` | Multipart upload (`audio`, optional `attendee_emails`, `send_email`) |
+| `GET` | `/api/meetings/` | Paginated list of persisted meetings (`limit` 1–100, `offset >= 0`) |
+| `GET` | `/api/meetings/{meeting_id}` | Full meeting record including transcript, coverage, and email outcome |
+| `DELETE` | `/api/meetings/{meeting_id}` | Delete a persisted meeting record |
 
-## Example Request
+## Verification Commands
 
-```bash
-curl -X POST http://localhost:8000/api/meetings/process \
-  -F "audio=@recording.wav" \
-  -F "attendee_emails=alice@company.com,bob@company.com"
-```
-
-```json
-{
-  "meeting_id": "mtg_3f9a1c2b7d4e",
-  "summary": "Team aligned on Q3 launch timeline.",
-  "action_items": [
-    {"task": "Finalize spec doc", "owner": "Alice", "due": "2026-06-20", "priority": "HIGH"}
-  ],
-  "decisions": ["Launch on July 1st"],
-  "open_questions": ["Who handles customer comms?"]
-}
-```
-
-## Running Tests
-
-Tests use SQLite in-memory and mock all external services — no database or API key needed.
-
+Backend:
 ```bash
 cd backend
+pip check
+flake8 app tests
+mypy app tests
 pytest --tb=short -v
+pip-audit -r requirements.txt
 ```
 
-## Docker
-
+Frontend & Browser E2E:
 ```bash
-docker build -t smartmeet-ai .
-docker run -p 8000:8000 --env-file backend/.env smartmeet-ai
+cd frontend
+npm run typecheck
+npm test
+npm run build
+npx playwright install --with-deps chromium
+npm run test:e2e
+```
+
+Docker:
+```bash
+docker build -t smartmeet-ai:ci .
 ```
 
 ## Architecture
 
 ```
-POST /api/meetings/process
-       │
-       ▼
-  Audio Upload (multipart)
-       │
-       ▼
-  Whisper Transcription
-  (run_in_executor — non-blocking)
-       │
-       ▼
-  OpenRouter Extraction
-  (summary + action items + decisions)
-       │
-       ▼
-  Database Write
-  (Meeting record)
-       │
-       ▼
-  Email Summary (optional)
-       │
-       ▼
-  Return JSON Response
+React + TypeScript (Vite)
+  │  POST /api/meetings/process (multipart/form-data)
+  ▼
+Starlette 1.x API
+  ├── Access Control (API_KEY or explicit offline DEMO_MODE)
+  ├── Bounded Streaming Upload + Format & Magic-Byte Validation
+  ├── Temp File Storage (deleted in finally)
+  ├── Concurrency Cap & Processing Timeout
+  ├── Transcription Provider (SHA-256 matched sample fixture in offline mode)
+  ├── Extraction Provider (strict schema + transcript coverage disclosure)
+  ├── SQLite Persistence (Meeting + email outcome)
+  └── Optional Opt-In Emailer (send_email=true, HTML-escaped, mock-tested SMTP)
 ```
 
-## Project Structure
+## External Deployment Note
 
-```
-smartmeet-ai/
-├── backend/
-│   ├── app/
-│   │   ├── core/config.py       # Pydantic settings
-│   │   ├── db/models.py         # SQLAlchemy Meeting model
-│   │   ├── db/session.py        # Async engine
-│   │   ├── routes/meetings.py   # API routes
-│   │   ├── services/
-│   │   │   ├── transcriber.py   # Whisper (async-safe)
-│   │   │   ├── extractor.py     # OpenRouter extraction
-│   │   │   └── emailer.py       # SMTP summary email
-│   │   └── main.py
-│   ├── tests/
-│   │   └── test_meetings.py
-│   ├── conftest.py
-│   ├── pytest.ini
-│   ├── requirements.txt
-│   └── .env.example
-├── frontend/                    # React UI
-├── Dockerfile
-└── README.md
-```
+Previous revisions of this README referenced `https://smartmeet-ai-yxjr.onrender.com`. Render Auto-Deploy is disabled; this upgrade does not trigger or verify any live Render deployment.
 
 ## License
 
