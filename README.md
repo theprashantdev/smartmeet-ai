@@ -171,4 +171,4 @@ Previous revisions of this README referenced `https://smartmeet-ai-yxjr.onrender
 
 ## License
 
-MIT © [Prashant Raj](https://github.com/theprashantdev)
+MIT © [Prashant Kumar](https://github.com/theprashantdev)
