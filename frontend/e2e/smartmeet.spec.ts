@@ -9,10 +9,13 @@ test('end-to-end sample meeting, export, keyboard tabs, and mobile layout', asyn
 
   // Run bundled synthetic sample through the real multipart upload + backend pipeline.
   await page.getByRole('button', { name: /Run sample meeting/i }).click()
-  await expect(page.getByText(/twenty pilot teams first/i)).toBeVisible({ timeout: 10000 })
-  await expect(page.getByText('Arjun')).toBeVisible()
-  await expect(page.getByText('2026-07-03')).toBeVisible()
-  await expect(page.getByText('Not stated').first()).toBeVisible()
+  const panel = page.getByRole('tabpanel')
+  await expect(
+    panel.getByRole('listitem').filter({ hasText: /twenty pilot teams first/i })
+  ).toBeVisible({ timeout: 10000 })
+  await expect(panel.getByRole('cell', { name: 'Arjun', exact: true })).toBeVisible()
+  await expect(panel.getByRole('cell', { name: '2026-07-03', exact: true })).toBeVisible()
+  await expect(panel.getByRole('cell', { name: 'Not stated', exact: true }).first()).toBeVisible()
 
   await page.screenshot({ path: 'e2e-artifacts/02-desktop-results.png', fullPage: true })
 
